@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Mac
+.DS_Store
+
+# Data files - do not upload
+*.npz
+*.npy
+*.csv
+*.xlsx
+*.h5
+*.hdf5
+data/
+results/
+outputs/
+activation_results/
+dose_results/
+
+# Images/plots if generated
+*.png
+*.jpg
+*.jpeg
+*.pdf
+
+# Environments
+.env
+.venv/
+venv/
