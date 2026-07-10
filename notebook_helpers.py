@@ -1,4 +1,8 @@
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -35,6 +39,31 @@ def set_random_seed(random_seed):
         np.random.seed(int(random_seed))
 
 
+def output_plot_path(save_name, output_dir="outputs"):
+    """Resolve relative plot filenames under the output directory."""
+    if save_name is None:
+        return None
+
+    path = Path(save_name)
+    if not path.is_absolute():
+        output_dir = Path(output_dir)
+        if len(path.parts) == 0 or path.parts[0] != output_dir.name:
+            path = output_dir / path
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def save_figure_to_output(fig, save_name, dpi=300, bbox_inches="tight"):
+    """Save a figure, routing bare relative PNG names into outputs/."""
+    save_path = output_plot_path(save_name)
+    if save_path is None:
+        return None
+
+    fig.savefig(save_path, dpi=dpi, bbox_inches=bbox_inches)
+    return save_path
+
+
 def random_unit_vector(rng):
     """Return a random 2D unit vector using a NumPy Generator."""
     direction = rng.normal(0.0, 1.0, 2)
@@ -42,6 +71,90 @@ def random_unit_vector(rng):
     if mag == 0.0:
         return np.array([1.0, 0.0])
     return direction / mag
+
+
+def resolve_worker_count(n_workers, n_tasks):
+    """Normalize notebook worker settings to a safe process count."""
+    n_tasks = int(n_tasks)
+    if n_tasks <= 1 or n_workers is None:
+        return 1
+
+    if isinstance(n_workers, str):
+        text = n_workers.strip().lower()
+        if text in {"auto", "all"}:
+            requested = os.cpu_count() or 1
+        else:
+            requested = int(text)
+    else:
+        requested = int(n_workers)
+
+    if requested <= 1:
+        return 1
+    return min(requested, n_tasks)
+
+
+def make_source_seeds(n_source_neutrons, random_seed):
+    """Return independent uint32 seeds for source histories in parallel mode."""
+    if random_seed is None:
+        seed_sequence = np.random.SeedSequence()
+    else:
+        seed_sequence = np.random.SeedSequence(int(random_seed))
+
+    child_sequences = seed_sequence.spawn(int(n_source_neutrons))
+    return [int(seq.generate_state(1, dtype=np.uint32)[0]) for seq in child_sequences]
+
+
+_WORKER_MATERIAL = None
+_WORKER_SETTINGS = None
+
+
+def many_source_worker_init(worker_inputs, settings):
+    """Attach worker-local material inputs once per process."""
+    global _WORKER_MATERIAL, _WORKER_SETTINGS
+
+    material_file = worker_inputs.get("material_file")
+    xs_dir = worker_inputs.get("xs_dir")
+    if material_file is None or xs_dir is None:
+        raise ValueError("Parallel many-source mode requires material_file and xs_dir.")
+
+    _WORKER_MATERIAL = material_from_composition_file(
+        material_file=material_file,
+        xs_dir=xs_dir,
+    )
+    _WORKER_SETTINGS = settings
+
+
+def run_one_source_worker(task):
+    """Run one source-neutron history inside a worker process."""
+    source_id, source_seed, starting_idx = task
+    settings = _WORKER_SETTINGS
+
+    if source_seed is not None:
+        np.random.seed(int(source_seed))
+
+    starting_neutron = SimpleNeutron(
+        energy_eV=settings["initial_energy_eV"],
+        x=settings["start_x"],
+        y=settings["start_y"],
+        direction=random_unit_vector_2d(),
+        box_size_m=settings["box_size_m"],
+        idx=int(starting_idx),
+        generation=0,
+        parent_idx=None,
+    )
+
+    source_neutrons = run_neutron_population_event_driven_material(
+        starting_neutron=starting_neutron,
+        material=_WORKER_MATERIAL,
+        max_events=settings["max_events_per_source"],
+        max_neutrons=settings["max_neutrons_per_source"],
+    )
+
+    for neutron in source_neutrons:
+        for row in neutron.history:
+            row["source_id"] = int(source_id)
+
+    return source_neutrons
 
 
 def load_material_summary(material_file, xs_dir):
@@ -161,36 +274,90 @@ def run_many_source_neutrons(
     start_y=0.0,
     max_events_per_source=500,
     max_neutrons_per_source=500,
+    n_workers=1,
+    source_seeds=None,
+    material_file=None,
+    xs_dir=None,
 ):
     """Run many independent source-neutron histories."""
+    n_source = int(n_source_neutrons)
+    workers = resolve_worker_count(n_workers, n_source)
     all_neutrons = []
-    next_starting_idx = 0
 
-    for source_id in range(int(n_source_neutrons)):
-        starting_neutron = SimpleNeutron(
-            energy_eV=initial_energy_eV,
-            x=start_x,
-            y=start_y,
-            direction=random_unit_vector_2d(),
-            box_size_m=box_size_m,
-            idx=next_starting_idx,
-            generation=0,
-            parent_idx=None,
+    if workers <= 1:
+        next_starting_idx = 0
+
+        for source_id in range(n_source):
+            starting_neutron = SimpleNeutron(
+                energy_eV=initial_energy_eV,
+                x=start_x,
+                y=start_y,
+                direction=random_unit_vector_2d(),
+                box_size_m=box_size_m,
+                idx=next_starting_idx,
+                generation=0,
+                parent_idx=None,
+            )
+
+            source_neutrons = run_neutron_population_event_driven_material(
+                starting_neutron=starting_neutron,
+                material=material,
+                max_events=max_events_per_source,
+                max_neutrons=max_neutrons_per_source,
+            )
+
+            for neutron in source_neutrons:
+                for row in neutron.history:
+                    row["source_id"] = source_id
+
+            all_neutrons.extend(source_neutrons)
+            next_starting_idx = max(neutron.idx for neutron in all_neutrons) + 1
+
+        return all_neutrons
+
+    if material_file is None and isinstance(material, dict):
+        material_file = material.get("source_file")
+    if xs_dir is None and isinstance(material, dict):
+        xs_dir = material.get("xs_dir")
+
+    if material_file is None or xs_dir is None:
+        raise ValueError(
+            "Parallel many-source mode requires material_file and xs_dir so "
+            "worker processes can load their own nuclear-data files. Rerun the "
+            "material-loading cell so the material carries its source paths."
         )
 
-        source_neutrons = run_neutron_population_event_driven_material(
-            starting_neutron=starting_neutron,
-            material=material,
-            max_events=max_events_per_source,
-            max_neutrons=max_neutrons_per_source,
-        )
+    if source_seeds is None:
+        source_seeds = make_source_seeds(n_source, random_seed=None)
 
-        for neutron in source_neutrons:
-            for row in neutron.history:
-                row["source_id"] = source_id
+    id_stride = max(int(max_neutrons_per_source), 1)
+    tasks = [
+        (source_id, source_seeds[source_id], source_id * id_stride)
+        for source_id in range(n_source)
+    ]
+    settings = {
+        "initial_energy_eV": float(initial_energy_eV),
+        "box_size_m": float(box_size_m),
+        "start_x": float(start_x),
+        "start_y": float(start_y),
+        "max_events_per_source": int(max_events_per_source),
+        "max_neutrons_per_source": int(max_neutrons_per_source),
+    }
+    chunksize = max(1, n_source // max(workers * 8, 1))
+    worker_inputs = {
+        "material_file": str(material_file),
+        "xs_dir": str(xs_dir),
+    }
 
-        all_neutrons.extend(source_neutrons)
-        next_starting_idx = max(neutron.idx for neutron in all_neutrons) + 1
+    print(f"Running {n_source} source neutrons with {workers} worker processes.")
+
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=many_source_worker_init,
+        initargs=(worker_inputs, settings),
+    ) as executor:
+        for source_neutrons in executor.map(run_one_source_worker, tasks, chunksize=chunksize):
+            all_neutrons.extend(source_neutrons)
 
     return all_neutrons
 
@@ -206,12 +373,24 @@ def run_many_source_transport(
     max_neutrons_per_source=500,
     random_seed=None,
     reset_cache=True,
+    n_workers=1,
+    material_file=None,
+    xs_dir=None,
 ):
     """Run many source neutrons and return neutrons, history DataFrame, and execution time."""
     set_random_seed(random_seed)
 
     if reset_cache and "_reaction_cache" in material:
         clear_material_reaction_cache(material)
+
+    n_source = int(n_source_neutrons)
+    workers = resolve_worker_count(n_workers, n_source)
+    if workers > 1:
+        if material_file is None and isinstance(material, dict):
+            material_file = material.get("source_file")
+        if xs_dir is None and isinstance(material, dict):
+            xs_dir = material.get("xs_dir")
+    source_seeds = make_source_seeds(n_source, random_seed) if workers > 1 else None
 
     start_time = time.perf_counter()
 
@@ -224,12 +403,17 @@ def run_many_source_transport(
         start_y=start_y,
         max_events_per_source=max_events_per_source,
         max_neutrons_per_source=max_neutrons_per_source,
+        n_workers=workers,
+        source_seeds=source_seeds,
+        material_file=material_file,
+        xs_dir=xs_dir,
     )
 
     hist_df = all_neutron_histories_dataframe(neutrons)
     execution_time = time.perf_counter() - start_time
 
     print("Source neutrons launched:", n_source_neutrons)
+    print("Worker processes:", workers)
     print("Total neutron objects including secondaries:", len(neutrons))
     print("Alive at end:", sum(neutron.alive for neutron in neutrons))
     if "source_id" in hist_df.columns:
@@ -282,7 +466,7 @@ def plot_neutron_trajectories(
     save_name="neutron_traj.png",
     show_labels=True,
 ):
-    """Plot neutron trajectories in the x-y plane and save in the current folder."""
+    """Plot neutron trajectories in the x-y plane and save under outputs/."""
     if max_paths is None:
         selected_neutrons = list(neutrons)
     else:
@@ -322,7 +506,7 @@ def plot_neutron_trajectories(
     ax.legend()
 
     if save_name is not None:
-        fig.savefig(save_name, dpi=300, bbox_inches="tight")
+        save_figure_to_output(fig, save_name)
 
     plt.show()
     return fig, ax
@@ -334,6 +518,7 @@ def make_auto_activity_time_grid(
     points_per_decade=80,
     min_linear_points=400,
     half_lives_to_show=8.0,
+    min_activity_half_life_s=1.0e-12,
 ):
     """Build an activity time grid from production times and radioactive half-lives."""
     activation_df = activation_product_dataframe(hist_df)
@@ -357,6 +542,8 @@ def make_auto_activity_time_grid(
     radioactive_df = activation_df[activation_df["is_radioactive"] == True].copy()
     half_lives = pd.to_numeric(radioactive_df["half_life_s"], errors="coerce").dropna().values.astype(float)
     half_lives = half_lives[np.isfinite(half_lives) & (half_lives > 0.0)]
+    if min_activity_half_life_s is not None and min_activity_half_life_s > 0.0:
+        half_lives = half_lives[half_lives >= float(min_activity_half_life_s)]
 
     if len(half_lives) == 0:
         t_end = max(10.0 * transport_span, 1.0)
@@ -424,6 +611,7 @@ def compute_activity_outputs(
     min_linear_points=400,
     half_lives_to_show=8.0,
     max_chain_generations=20,
+    min_activity_half_life_s=1.0e-12,
 ):
     """Compute direct-product and daughter-chain activity outputs."""
     time_grid_s = make_auto_activity_time_grid(
@@ -432,6 +620,7 @@ def compute_activity_outputs(
         points_per_decade=points_per_decade,
         min_linear_points=min_linear_points,
         half_lives_to_show=half_lives_to_show,
+        min_activity_half_life_s=min_activity_half_life_s,
     )
 
     direct_activity_df, activation_df_with_decay = direct_activity_curves_from_history(
@@ -554,7 +743,7 @@ def plot_total_activity_auto(activity_df, y_col="total_Ci", ylabel="total activi
     ax.grid(True, alpha=0.3, which="both")
 
     if save_name is not None:
-        fig.savefig(save_name, dpi=300, bbox_inches="tight")
+        save_figure_to_output(fig, save_name)
 
     plt.show()
     return fig, ax
@@ -596,7 +785,7 @@ def plot_isotope_activities_auto(activity_df, unit="Bq", save_name=None):
     ax.legend()
 
     if save_name is not None:
-        fig.savefig(save_name, dpi=300, bbox_inches="tight")
+        save_figure_to_output(fig, save_name)
 
     plt.show()
     return fig, ax
